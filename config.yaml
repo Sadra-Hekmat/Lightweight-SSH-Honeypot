@@ -1,43 +1,42 @@
-# SSH Honeypot Configuration (config.yaml)
-# ==========================================
+# SSH Honeypot Configuration
+# Secrets: prefer env vars (ABUSEIPDB_API_KEY, ALERT_WEBHOOK_URL) over editing this file.
 
 server:
   host: "0.0.0.0"
-  port: 2222                        # Use 22 in production with capability binding
+  port: 2222                        # Docker maps host 22 -> container 2222 in production
   banner: "SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.5"
   fake_os: "Ubuntu 20.04 LTS"
-  host_key: "keys/server.key"       # RSA host key path
+  host_key: "keys/server.key"       # auto-generated on first start if missing
 
 logging:
-  log_dir: "logs/"
+  log_dir: "logs/"                  # JSON lines, rotated daily
   log_level: "INFO"
-  rotate_daily: true
-  format: "json"                    # json | csv
 
 geo_enrichment:
-  enabled: true
-  provider: "ip-api"                # ip-api (free) | maxmind | abuseipdb
-  abuseipdb_api_key: "YOUR_KEY_HERE"
+  enabled: true                     # ip-api.com (free, HTTP) + optional AbuseIPDB
+  abuseipdb_api_key: ""             # or env ABUSEIPDB_API_KEY
 
 alerting:
   enabled: true
-  threshold: 10                     # attempts before alert fires
-  window_seconds: 60
+  threshold: 10                     # attempts from one IP ...
+  window_seconds: 60                # ... within this window (then muted for one window)
+  include_password: false           # put the sample password in the alert text?
   channels:
-    webhook_url: ""                 # Slack/Discord webhook URL
-    email: ""
+    webhook_url: ""                 # Slack/Discord webhook, or env ALERT_WEBHOOK_URL
 
+fake_shell:
+  enabled: true                     # false = always reject (credentials only)
+  accept_after_attempts: 5          # per IP (1h memory): attempt N and later are accepted
+  max_commands: 100                 # per session
+  
 reporting:
   enabled: true
-  schedule: "00:00"                 # Daily report time (UTC)
+  schedule: "00:00"                 # UTC; reports on the previous day
   output_dir: "reports/"
-  formats:
-    - html
-    - pdf
-  email_report: false
-  recipient_email: ""
+  formats: [html, pdf]
 
 security:
   max_connections: 500
-  connection_timeout: 30
-  memory_limit_mb: 128
+  max_connections_per_ip: 10
+  connection_timeout: 30            # seconds to finish login
+  session_max_seconds: 300          # fake shell hard cap

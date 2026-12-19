@@ -1,0 +1,9 @@
+keys/
+logs/
+reports/
+.env
+.env.uid
+.venv/
+__pycache__/
+*.pyc
+.DS_Store

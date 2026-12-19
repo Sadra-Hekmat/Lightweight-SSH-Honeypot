@@ -1,25 +1,24 @@
-version: "3.9"
-
 services:
   honeypot:
     build: .
     container_name: ssh_honeypot
+    user: "${HONEYPOT_UID:-1000}:${HONEYPOT_GID:-1000}"   # setup.sh exports your uid so bind mounts are writable
     ports:
-      - "2222:2222"       # Change to "22:2222" in production
+      - "2222:2222"            # production: "22:2222" (move your real sshd first!)
     volumes:
-      - ./logs:/app/logs           # Persistent logs (US-11)
-      - ./reports:/app/reports     # Persistent reports
-      - ./keys:/app/keys           # RSA host key
-    restart: unless-stopped
-    mem_limit: 128m                # NFR-2: memory cap
-    cpus: "0.5"                    # NFR-3: CPU cap
-    networks:
-      - honeypot_net
+      - ./logs:/app/logs
+      - ./reports:/app/reports
+      - ./keys:/app/keys       # host key is generated here on first start
     environment:
-      - TZ=UTC
-
-networks:
-  honeypot_net:
-    driver: bridge
-    # Isolate from other containers (FR-6.1, US-12)
-    internal: false
+      TZ: UTC
+      ABUSEIPDB_API_KEY: "${ABUSEIPDB_API_KEY:-}"
+      ALERT_WEBHOOK_URL: "${ALERT_WEBHOOK_URL:-}"
+    restart: unless-stopped
+    mem_limit: 256m            # PDF rendering runs in a short-lived subprocess
+    cpus: "0.5"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # Needs outbound internet for GeoIP/webhooks but must NOT reach your LAN:
+    # enforce that with host firewall rules / a separate VLAN (see README).

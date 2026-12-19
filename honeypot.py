@@ -1,133 +1,213 @@
 #!/usr/bin/env python3
 """
-Lightweight SSH Honeypot
-Requirement: FR-1, FR-2, FR-5, NFR-1 to NFR-4
+Lightweight SSH honeypot (FR-1, FR-2, FR-5, NFR-1..4).
+
+Logs every password / public-key attempt. After `fake_shell.accept_after_attempts`
+attempts from one IP it "lets the attacker in" to a pure-emulation shell
+(fakeshell.py) and logs every command. Nothing is ever executed on the host.
 """
 
 import asyncio
-import asyncssh
-import json
 import logging
 import os
-import signal
-import yaml
+import time
+import uuid
 from datetime import datetime, timezone
-from collections import defaultdict
-from enrichment import enrich_ip
+
+import asyncssh
+
+import enrichment
 from alerting import AlertManager
+from config import load_config
+from fakeshell import FakeShell
+from storage import AttemptLog
+from util import SlidingWindowAlert, TTLCounter
 
-# ── Load config ──────────────────────────────────────────────────────────────
-with open("config.yaml") as f:
-    CFG = yaml.safe_load(f)
+CFG = load_config()
+S_CFG, A_CFG, SEC, FS = CFG["server"], CFG["alerting"], CFG["security"], CFG["fake_shell"]
 
-S_CFG   = CFG["server"]
-L_CFG   = CFG["logging"]
-A_CFG   = CFG["alerting"]
-SEC_CFG = CFG["security"]
-
-# ── Logging setup ─────────────────────────────────────────────────────────────
-os.makedirs(L_CFG["log_dir"], exist_ok=True)
-log_filename = os.path.join(
-    L_CFG["log_dir"],
-    f"attempts_{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.json"
-)
-
-logging.basicConfig(
-    level=getattr(logging, L_CFG["log_level"]),
-    format="%(asctime)s [%(levelname)s] %(message)s",
-)
 logger = logging.getLogger("honeypot")
+enrichment.configure(CFG["geo_enrichment"])
 
 alert_mgr = AlertManager(A_CFG)
+alert_rule = SlidingWindowAlert(A_CFG.get("threshold", 10), A_CFG.get("window_seconds", 60))
+ip_attempts = TTLCounter(ttl=3600)           # drives accept-after-N
+store = AttemptLog(CFG["logging"]["log_dir"])
 
-# ── Rate-tracking for alerting (FR-5.1) ──────────────────────────────────────
-attempt_tracker: dict[str, list[float]] = defaultdict(list)
+MAX_CONN = SEC.get("max_connections", 500)
+MAX_PER_IP = SEC.get("max_connections_per_ip", 10)
+SESSION_LIMIT = SEC.get("session_max_seconds", 300)
+MAX_CMDS = FS.get("max_commands", 100)
 
-
-def write_log_entry(entry: dict):
-    """Append a JSON log entry atomically (FR-2.1, FR-2.2)."""
-    with open(log_filename, "a") as f:
-        f.write(json.dumps(entry) + "\n")
-
-
-async def check_alert(ip: str, username: str, password: str):
-    """Fire alert if IP exceeds threshold within window (FR-5.1)."""
-    now = asyncio.get_event_loop().time()
-    window = A_CFG["window_seconds"]
-    attempt_tracker[ip] = [t for t in attempt_tracker[ip] if now - t < window]
-    attempt_tracker[ip].append(now)
-
-    count = len(attempt_tracker[ip])
-    if count == A_CFG["threshold"]:
-        await alert_mgr.send(
-            ip=ip,
-            count=count,
-            window=window,
-            sample_creds={"username": username, "password": password},
-        )
+_active_total = 0
+_active_by_ip: dict[str, int] = {}
+_servers: dict[tuple, "HoneypotServer"] = {}   # peername -> server, for the shell handler
 
 
-# ── SSH Server handler ────────────────────────────────────────────────────────
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
 class HoneypotServer(asyncssh.SSHServer):
-    """
-    Emulates a vulnerable SSH server (FR-1).
-    Always rejects auth; logs every attempt (FR-2).
-    """
-
     def connection_made(self, conn):
-        self._conn = conn
-        self._peer_ip = conn.get_extra_info("peername")[0]
+        global _active_total
+        peer = conn.get_extra_info("peername") or ("unknown", 0)
+        self._peer, self._ip = tuple(peer[:2]), peer[0]
+        self._conn, self._counted = conn, False
+        self.session_id = uuid.uuid4().hex[:12]
+        self._t0, self._connect_time = time.monotonic(), _now()
         self._client_version = conn.get_extra_info("client_version", "unknown")
-        self._connect_time = datetime.now(timezone.utc).isoformat()
-        logger.info(f"[+] Connection from {self._peer_ip}")
+        self.attempts = 0
+        self.authenticated_user = None
+
+        if _active_total >= MAX_CONN or _active_by_ip.get(self._ip, 0) >= MAX_PER_IP:
+            conn.abort()  # connection flood protection (NFR-2)
+            return
+        _active_total += 1
+        _active_by_ip[self._ip] = _active_by_ip.get(self._ip, 0) + 1
+        self._counted = True
+        _servers[self._peer] = self
+        # Start geo lookup now so it overlaps the SSH handshake.
+        self._geo_task = asyncio.ensure_future(enrichment.enrich_ip(self._ip))
+        logger.info("[+] %s connected (%s)", self._ip, self.session_id)
 
     def connection_lost(self, exc):
-        logger.debug(f"[-] Connection closed from {self._peer_ip}")
+        global _active_total
+        if not self._counted:
+            return
+        _active_total -= 1
+        n = _active_by_ip.get(self._ip, 1) - 1
+        _active_by_ip.pop(self._ip, None) if n <= 0 else _active_by_ip.__setitem__(self._ip, n)
+        _servers.pop(self._peer, None)
+        if not self._geo_task.done():
+            self._geo_task.cancel()
+        store.write({
+            "event": "connection_closed", "session_id": self.session_id, "src_ip": self._ip,
+            "connect_time": self._connect_time, "attempts": self.attempts,
+            "duration_s": round(time.monotonic() - self._t0, 2),
+        })
 
-    def begin_auth(self, username: str) -> bool:
-        self._username = username
-        return True  # always continue to password check
+    def begin_auth(self, username):
+        return True
 
-    def password_auth_requested(self, username: str, password: str) -> bool | asyncssh.PasswordChangeRequired:
-        asyncio.get_event_loop().create_task(
-            self._log_and_alert(username, password)
-        )
-        return False  # always deny (FR-1.3)
+    def password_auth_supported(self):
+        return True
 
-    def public_key_auth_requested(self, username: str, key) -> bool:
-        return False  # deny key auth too
+    def public_key_auth_supported(self):
+        return True   # offered only so we can log key fingerprints
 
-    async def _log_and_alert(self, username: str, password: str):
-        geo = await enrich_ip(self._peer_ip)
+    async def validate_public_key(self, username, key):
+        await self._record(username, method="publickey", secret=key.get_fingerprint())
+        return False
+
+    async def validate_password(self, username, password):
+        n = ip_attempts.incr(self._ip)
+        accept = bool(FS.get("enabled", True)) and password != "" and n >= FS.get("accept_after_attempts", 5)
+        await self._record(username, method="password", secret=password, success=accept)
+        if accept:
+            self.authenticated_user = username
+        return accept
+
+    async def _geo(self) -> dict:
+        try:
+            return await asyncio.wait_for(asyncio.shield(self._geo_task), 2)
+        except Exception:
+            return {"country": None, "city": None, "asn": None, "abuse_score": None}
+
+    async def _record(self, username, method, secret, success=False):
+        self.attempts += 1
+        geo = await self._geo()
         entry = {
-            "timestamp":      self._connect_time,
-            "src_ip":         self._peer_ip,
-            "username":       username,
-            "password":       password,
-            "client_version": self._client_version,
-            "geo":            geo,
+            "event": "auth", "session_id": self.session_id, "timestamp": _now(),
+            "connect_time": self._connect_time, "src_ip": self._ip, "username": username,
+            "method": method, "success": success, "client_version": self._client_version,
+            "geo": geo,
         }
-        write_log_entry(entry)
-        logger.info(f"  user={username} pass={password} ip={self._peer_ip} country={geo.get('country', '?')} ")
-        await check_alert(self._peer_ip, username, password)
+        entry["fingerprint" if method == "publickey" else "password"] = secret
+        store.write(entry)
+        logger.info("auth %s user=%r ip=%s ok=%s country=%s", method, username, self._ip, success, geo.get("country"))
+        count = alert_rule.hit(self._ip)
+        if count:
+            asyncio.ensure_future(alert_mgr.send(
+                self._ip, count, A_CFG.get("window_seconds", 60),
+                {"username": username, "password": secret if method == "password" else "<pubkey>"}, geo))
 
 
-# ── Start server ──────────────────────────────────────────────────────────────
+async def handle_session(process: asyncssh.SSHServerProcess):
+    """Fake shell. Everything is emulated by FakeShell; nothing is executed."""
+    peer = tuple((process.get_extra_info("peername") or ("?", 0))[:2])
+    srv = _servers.get(peer)
+    sid = srv.session_id if srv else "?"
+    user = process.get_extra_info("username") or "root"
+    shell = FakeShell(user, fake_os=S_CFG.get("fake_os", "Ubuntu 20.04 LTS"))
+    n_cmds = 0
+
+    def log_cmd(line: str, kind: str):
+        store.write({"event": "command", "session_id": sid, "src_ip": peer[0],
+                     "username": user, "command": line.strip()[:1024], "kind": kind})
+
+    try:
+        if process.command:  # ssh host 'cmd'
+            log_cmd(process.command, "exec")
+            process.stdout.write(shell.execute(process.command))
+            return
+        process.stdout.write(f"Welcome to {shell.os} (GNU/Linux 5.4.0-135-generic x86_64)\n\n")
+        deadline = time.monotonic() + SESSION_LIMIT
+        while not shell.exited and n_cmds < MAX_CMDS:
+            process.stdout.write(shell.prompt)
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            try:
+                line = await asyncio.wait_for(process.stdin.readline(), left)
+            except asyncssh.TerminalSizeChanged:
+                continue
+            except (asyncssh.BreakReceived, asyncssh.SignalReceived):
+                break
+            except asyncio.TimeoutError:
+                break
+            if not line:  # EOF
+                break
+            if not line.strip():
+                continue
+            n_cmds += 1
+            log_cmd(line, "interactive")
+            process.stdout.write(shell.execute(line))
+    except (asyncssh.Error, ConnectionError, BrokenPipeError):
+        pass
+    finally:
+        process.exit(0)
+
+
+def ensure_host_key(path: str):
+    """Generate the host key on first start (kept stable afterwards so the
+    server fingerprint doesn't change between restarts)."""
+    if os.path.exists(path):
+        return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    logger.info("Generating RSA host key at %s", path)
+    key = asyncssh.generate_private_key("ssh-rsa", key_size=3072)
+    key.write_private_key(path)
+    os.chmod(path, 0o600)
+
+
 async def start_honeypot():
-    logger.info(f"Starting SSH Honeypot on {S_CFG['host']}:{S_CFG['port']}")
+    ensure_host_key(S_CFG["host_key"])
+    logger.info("Starting SSH honeypot on %s:%s", S_CFG["host"], S_CFG["port"])
     server = await asyncssh.create_server(
         HoneypotServer,
         S_CFG["host"],
         S_CFG["port"],
         server_host_keys=[S_CFG["host_key"]],
-        server_version=S_CFG["banner"],
+        server_version=S_CFG["banner"].removeprefix("SSH-2.0-"),
+        process_factory=handle_session,
+        login_timeout=SEC.get("connection_timeout", 30),
+        line_editor=True,
     )
-    async with server:
+    try:
         await server.wait_closed()
-
-
-if __name__ == "__main__":
-    loop = asyncio.get_event_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, loop.stop)
-    loop.run_until_complete(start_honeypot())
+    finally:
+        server.close()
+        store.close()
+        await alert_mgr.close()
+        await enrichment.close()

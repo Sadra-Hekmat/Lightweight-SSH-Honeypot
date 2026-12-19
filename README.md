@@ -1,6 +1,6 @@
 # 🍯 Lightweight SSH Honeypot
 
-A production-ready SSH honeypot built in Python that captures attacker credentials,
+A lightweight SSH honeypot built in Python that captures attacker credentials and (after a few tries) the commands they run in a **fake, emulated shell**,
 enriches with geolocation/reputation data, fires real-time alerts, and generates
 automated daily HTML/PDF threat reports.
 
@@ -35,34 +35,25 @@ automated daily HTML/PDF threat reports.
 
 ---
 
-## Quick Start (Docker)
+## Quick Start
 
+**Docker (Mac / Linux)** — Docker Desktop must be running:
 ```bash
-# 1. Clone / copy project files
-git clone <your-repo> ssh-honeypot && cd ssh-honeypot
-
-# 2. One-command setup
-chmod +x setup.sh && ./setup.sh
-
-# 3. Watch logs in real time
+./setup.sh                      # builds, starts, creates the host key on first run
 docker logs -f ssh_honeypot
+ssh -p 2222 root@localhost      # test it: enter any password; attempt #5+ "succeeds"
 ```
 
----
-
-## Manual Setup (virtualenv)
-
+**Native on macOS (no Docker)**
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
+python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-
-# Generate RSA host key
-ssh-keygen -t rsa -b 4096 -f keys/server.key -N ""
-
-# Start
-python main.py
+python main.py                  # host key auto-generated in keys/
+python reporter.py 2026-01-31   # report for one date (default: yesterday)
 ```
+PDF output needs weasyprint's native libs (`brew install pango`); without them you still get HTML.
+
+**Tests (no dependencies):** `python3 -m unittest discover -s tests`
 
 ---
 
@@ -70,12 +61,14 @@ python main.py
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `server.port` | `2222` | Listening port (use 22 in prod) |
-| `server.banner` | OpenSSH 8.2 | Fake SSH banner |
-| `alerting.threshold` | `10` | Attempts before alert |
-| `alerting.window_seconds` | `60` | Alert time window |
-| `reporting.schedule` | `"00:00"` | Daily report time (UTC) |
-| `geo_enrichment.abuseipdb_api_key` | `""` | Optional AbuseIPDB key |
+| `server.port` | `2222` | Listening port |
+| `fake_shell.enabled` | `true` | `false` = always reject (credentials only) |
+| `fake_shell.accept_after_attempts` | `5` | Per-IP attempt number from which logins succeed |
+| `alerting.threshold` / `window_seconds` | `10` / `60` | Alert when one IP reaches N attempts in the window |
+| `reporting.schedule` | `"00:00"` | Daily run (UTC); reports on the **previous** day |
+| `security.max_connections(_per_ip)` | `500` / `10` | Flood limits |
+
+Secrets via environment: `ABUSEIPDB_API_KEY`, `ALERT_WEBHOOK_URL`.
 
 ---
 
@@ -99,24 +92,13 @@ python main.py
 
 ---
 
-## Generate Report Manually
-
-```bash
-python reporter.py
-# Output: reports/report_YYYY-MM-DD.html
-#         reports/report_YYYY-MM-DD.pdf  (requires weasyprint)
-```
-
----
-
 ## Production Deployment Notes
 
-- Change `ports` to `"22:2222"` in `docker-compose.yml` to capture real port 22 traffic
-- Move real SSH daemon to a non-standard port (e.g., 2222 → 22222)
-- Set `CAP_NET_BIND_SERVICE` if running without Docker on port 22:
-  `sudo setcap cap_net_bind_service=+ep $(which python3)`
-- Ensure the honeypot container has **no access** to production network (NFR-5, US-12)
-- Store AbuseIPDB key in a `.env` file, never in `config.yaml` committed to git
+- Move your real sshd off port 22 first, then set `ports: "22:2222"` in `docker-compose.yml`.
+- The fake shell is **pure emulation** (`fakeshell.py`): no command is ever executed and no host file is read.
+- The container needs outbound internet (GeoIP, webhook) but **must not reach your LAN** — enforce with a firewall/VLAN; Docker's bridge alone does not do this.
+- Logs contain attacker-supplied passwords/commands: treat them as untrusted data, restrict access, and set a retention policy (GDPR).
+- GeoIP uses plain-HTTP ip-api.com (free tier, 45 req/min); attacker IPs are sent to that service.
 
 ---
 
@@ -141,3 +123,4 @@ on networks you do not own. Captured credential data may be subject to GDPR
 | `config.yaml` | FR-1.4, FR-5.1, US-02, US-10 |
 | `Dockerfile` | NFR-4, NFR-6, US-11, US-12 |
 | `docker-compose.yml` | FR-6, NFR-2, US-11, US-12 |
+| `fakeshell.py`, `util.py`, `storage.py`, `config.py` | fake shell, bounded state, daily-rotating log, config/env loading |
